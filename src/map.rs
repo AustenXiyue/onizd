@@ -266,6 +266,11 @@ impl Map {
             Entry::Occupied(entry) =>
                 if entry.get().is_empty() { entry.remove(); }
         }
+        match self.objects.entry(loc) {
+            Entry::Vacant(_) => (),
+            Entry::Occupied(entry) =>
+                if entry.get().is_empty() { entry.remove(); }
+        }
     }
     /// Get a queue that will receive all registrations and unregistratinos
     /// that take place on the map, pre-filled with all currently-active registrations.

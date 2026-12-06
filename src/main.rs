@@ -87,6 +87,12 @@ pub const SUPPORTED_VERSIONS: &[i64] = &[0, 1, 2];
 pub const BACKUP_SUFFIX: &str = "~";
 /// Suffix to add to a filename when writing.
 pub const TEMP_SUFFIX: &str = "^";
+/// How often the map is saved while running, so a crash loses little.
+pub const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(60);
+/// Longest string field (other than an object) we accept from a client.
+pub const MAX_STRING: usize = 5464;
+/// Longest message we accept, not counting the object in `send_object`.
+pub const MAX_LINE: usize = 10000;
 
 pub type ClientID = u64;
 
@@ -107,10 +113,10 @@ fn expect_int<T: TryFrom<i64>>(val: &Value) -> std::io::Result<T> {
     }
 }
 
-fn expect_string(val: &Value) -> std::io::Result<&str> {
+fn expect_string(val: &Value, max_len: usize) -> std::io::Result<&str> {
     match val {
         Value::String(ref x) => {
-            if x.len() > 5464 { Err(errorize("String was too long")) }
+            if x.len() > max_len { Err(errorize("String was too long")) }
             else { Ok(x) }
         },
         _ => Err(errorize("Needed a string, got something else")),
@@ -137,6 +143,8 @@ async fn send_response(socket: &mut Client, mut json: Value,
 pub struct MessageCoder {
     verbosity: u32,
     out: Outputter,
+    /// Longest line we will buffer while waiting for its newline.
+    max_line: usize,
 }
 impl codec::Decoder for MessageCoder {
     type Item = Value;
@@ -166,7 +174,7 @@ impl codec::Decoder for MessageCoder {
                 }
             }
         }
-        if src.len() > 10000 {
+        if src.len() > self.max_line {
             return Err(errorize("Improbably long message"));
         }
         Ok(None)
@@ -203,7 +211,9 @@ async fn inner_client(out: &mut Outputter,
     let max_object_encoded_size: usize = (max_object_size + 2) * 4 / 3;
     socket.set_nodelay(true)?;
     let mut client = codec::Framed::new(socket, MessageCoder {
-        verbosity, out: out.clone()
+        verbosity, out: out.clone(),
+        // room for a `send_object` carrying the largest allowed object
+        max_line: max_object_encoded_size + MAX_LINE,
     });
     let recv_offset_y = if offset_mode { 1 } else { 0 };
     // make sure our client talks the right protocol at us
@@ -544,7 +554,8 @@ async fn inner_client(out: &mut Outputter,
                         "send_object" => {
                             let x = expect_int(&message["x"])?;
                             let y = expect_int(&message["y"])?;
-                            let base64_object = expect_string(&message["object"])?;
+                            let base64_object = expect_string(&message["object"],
+                                                              max_object_encoded_size)?;
                             if base64_object.len() > max_object_encoded_size {
                                 return Err(errorize("Received object was too \
                                                      many bytes long"))
@@ -612,7 +623,7 @@ async fn inner_client(out: &mut Outputter,
                         "register" => {
                             let x = expect_int(&message["x"])?;
                             let y = expect_int::<i32>(&message["y"])?;
-                            let what = expect_string(&message["what"])?;
+                            let what = expect_string(&message["what"], MAX_STRING)?;
                             let point = Point::new(x, y + register_maybe_offset(what, recv_offset_y));
                             if !map.lock().unwrap().register(point, client_id,
                                                              what.to_owned()) {
@@ -627,7 +638,7 @@ async fn inner_client(out: &mut Outputter,
                         "unregister" => {
                             let x = expect_int(&message["x"])?;
                             let y = expect_int::<i32>(&message["y"])?;
-                            let what = expect_string(&message["what"])?;
+                            let what = expect_string(&message["what"], MAX_STRING)?;
                             let point = Point::new(x, y + register_maybe_offset(what, recv_offset_y));
                             map.lock().unwrap().unregister(point, client_id, what);
                             if verbosity >= 1 {
@@ -744,34 +755,51 @@ fn true_main(invocation: Invocation,
         // improve odds that we terminate ourselves gracefully
         let _ = termination_tx.try_send(());
     });
+    if let Some(path) = invocation.save_file.clone() {
+        let map_clone = map.clone();
+        let mut out_clone = out.clone();
+        runtime.spawn(async move {
+            let mut ticker = interval(AUTOSAVE_INTERVAL);
+            ticker.tick().await; // the first tick is immediate
+            loop {
+                ticker.tick().await;
+                save_map(&map_clone, &path, &mut out_clone);
+            }
+        });
+    }
     runtime.block_on(async {
         termination_rx.recv().await.unwrap()
     });
     writeln!(out, "\n\nServer closing down...").unwrap();
-    match invocation.save_file {
-        None => (),
-        Some(ref path) => {
-            let temp_path = path.to_owned() + TEMP_SUFFIX;
-            match map.lock().unwrap().try_save(&temp_path) {
-                Ok(_) => {
-                    let backup_path = path.to_owned() + BACKUP_SUFFIX;
-                    match fs::rename(path, &backup_path) {
-                        Ok(_) => (),
-                        Err(x) if x.kind() == std::io::ErrorKind::NotFound
-                            => (),
-                        Err(x) => writeln!(out, "Error backing up map file: \
-                                                 {}", x).unwrap(),
-                    }
-                    match fs::rename(&temp_path, path) {
-                        Ok(_) => writeln!(out, "Map saved successfully."),
-                        Err(x) => writeln!(out, "Error moving new map file \
-                                                 into place: {}", x),
-                    }
-                },
-                Err(x) =>
-                    writeln!(out, "Error while saving map: {}", x),
-            }.unwrap();
+    if let Some(ref path) = invocation.save_file {
+        if save_map(&map, path, &mut out) {
+            writeln!(out, "Map saved successfully.").unwrap();
         }
+    }
+}
+
+/// Saves the map without ever leaving `path` half-written: write a temporary
+/// file, move the old map aside as a backup, then move the new one into
+/// place. Reports problems to `out`; returns whether the save worked.
+fn save_map(map: &Mutex<Map>, path: &str, out: &mut Outputter) -> bool {
+    let temp_path = path.to_owned() + TEMP_SUFFIX;
+    if let Err(x) = map.lock().unwrap().try_save(&temp_path) {
+        writeln!(out, "Error while saving map: {}", x).unwrap();
+        return false
+    }
+    let backup_path = path.to_owned() + BACKUP_SUFFIX;
+    match fs::rename(path, &backup_path) {
+        Ok(_) => (),
+        Err(x) if x.kind() == std::io::ErrorKind::NotFound => (),
+        Err(x) => writeln!(out, "Error backing up map file: {}", x).unwrap(),
+    }
+    match fs::rename(&temp_path, path) {
+        Ok(_) => true,
+        Err(x) => {
+            writeln!(out, "Error moving new map file into place: {}", x)
+                .unwrap();
+            false
+        },
     }
 }
 

@@ -65,6 +65,7 @@ impl AsyncWrite for MitZlibWriter {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context, buf: &[u8])
                   -> Poll<std::io::Result<usize>> {
         let me = Pin::into_inner(self);
+        // Nothing of `buf` has been taken yet, so `Pending` here is honest.
         match me.soft_flush(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(x)) => return Poll::Ready(Err(x)),
@@ -72,35 +73,52 @@ impl AsyncWrite for MitZlibWriter {
         }
         if buf.is_empty() { return Poll::Ready(Ok(0)) }
         me.unflushed_data_sent = true;
-        match me.zlib.compress_vec(buf, &mut me.buf,
-                                     FlushCompress::None) {
-            Ok(Status::Ok) => (),
-            // This should not happen
-            _ => return Poll::Ready(Err(errorize("compression \
-                                                  error")))
+        // `compress_vec` only writes into spare capacity, so keep making room
+        // until zlib has taken all of `buf`.
+        let total_in_before = me.zlib.total_in();
+        loop {
+            let taken: usize = (me.zlib.total_in() - total_in_before)
+                .try_into().unwrap();
+            if taken >= buf.len() { break }
+            me.buf.reserve(buf.len() - taken + 256);
+            let out_before = me.buf.len();
+            match me.zlib.compress_vec(&buf[taken..], &mut me.buf,
+                                       FlushCompress::None) {
+                Ok(Status::Ok) | Ok(Status::BufError) => (),
+                // This should not happen
+                _ => return Poll::Ready(Err(errorize("compression \
+                                                      error")))
+            }
+            if me.zlib.total_in() - total_in_before == taken as u64
+                && me.buf.len() == out_before {
+                return Poll::Ready(Err(errorize("compression stalled")))
+            }
         }
-        // assume everything got buffered o_O
+        // All of `buf` belongs to zlib now, so it counts as written even if
+        // the socket is busy: reporting `Pending` would make the caller hand
+        // us the same bytes again. `poll_flush` finishes sending them.
         match me.soft_flush(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(x)) => return Poll::Ready(Err(x)),
-            Poll::Ready(Ok(_)) => Poll::Ready(Ok(buf.len())),
+            Poll::Ready(Err(x)) => Poll::Ready(Err(x)),
+            _ => Poll::Ready(Ok(buf.len())),
         }
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context)
                   -> Poll<std::io::Result<()>> {
         let me = Pin::into_inner(self);
         if me.unflushed_data_sent {
-            match me.soft_flush(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(x)) => return Poll::Ready(Err(x)),
-                _ => (),
-            }
-            match me.zlib.compress_vec(&[], &mut me.buf,
-                                       FlushCompress::Sync) {
-                Ok(Status::Ok) | Ok(Status::BufError) => (),
-                // This should not happen
-                _ => return Poll::Ready(Err(errorize("compression \
-                                                      error")))
+            // A sync flush can produce more than the spare capacity holds;
+            // zlib keeps the rest until asked again. The flush is complete
+            // once zlib leaves some of the room unused.
+            loop {
+                me.buf.reserve(256);
+                match me.zlib.compress_vec(&[], &mut me.buf,
+                                           FlushCompress::Sync) {
+                    Ok(Status::Ok) | Ok(Status::BufError) => (),
+                    // This should not happen
+                    _ => return Poll::Ready(Err(errorize("compression \
+                                                          error")))
+                }
+                if me.buf.len() < me.buf.capacity() { break }
             }
             me.unflushed_data_sent = false;
         }
@@ -150,7 +168,15 @@ impl AsyncRead for MitZlibReader {
                 let wrote: usize = (total_in_after - total_in_before)
                     .try_into().unwrap();
                 me.cursor += wrote;
-                return Poll::Ready(Ok(read))
+                if read > 0 { return Poll::Ready(Ok(read)) }
+                // Input that decodes to nothing (the zlib header, a sync
+                // flush marker) must not look like end-of-stream to our
+                // caller, so go round again.
+                if wrote == 0 {
+                    return Poll::Ready(Err(errorize("decompression \
+                                                     stalled")))
+                }
+                continue;
             }
             me.cursor = 0;
             me.buf.clear();
