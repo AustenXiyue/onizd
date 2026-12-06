@@ -121,6 +121,7 @@ impl Map {
         let map = match phase {
             Phase::Gas => &mut self.gas_packets,
             Phase::Liquid => &mut self.liquid_packets,
+            Phase::Solid => return false, // channels only
         };
         let entry = map.entry(loc);
         match entry {
@@ -179,6 +180,7 @@ impl Map {
         let map = match phase {
             Phase::Gas => &mut self.gas_packets,
             Phase::Liquid => &mut self.liquid_packets,
+            Phase::Solid => return None, // channels only
         };
         let entry = map.entry(loc);
         match entry {

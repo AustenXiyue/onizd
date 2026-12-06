@@ -22,7 +22,7 @@ use serde::{Serialize,Deserialize};
 use crate::*;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
-pub enum Phase { Gas, Liquid }
+pub enum Phase { Gas, Liquid, Solid }
 #[derive(Clone,Copy,Debug,PartialEq,Serialize,Deserialize)]
 pub struct MatPacket {
     pub(crate) element: i32,
@@ -41,6 +41,8 @@ impl Phase {
         match self {
             &Phase::Gas => 1.0,
             &Phase::Liquid => 10.0,
+            // one conveyor rail's worth; solids only travel through channels
+            &Phase::Solid => 20.0,
         }
     }
 }

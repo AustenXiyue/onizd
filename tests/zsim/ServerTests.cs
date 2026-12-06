@@ -6,6 +6,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -132,6 +133,8 @@ namespace ZTransport {
         }
 
         const int WATER = 1836671383, ETHANOL = -87974045, OXYGEN = -1528777920;
+        // The server knows no elements; any id does for a solid.
+        const int ROCK = 12345;
 
         // send_packet into a channel; returns the server's reply (null: none).
         static JObject Put(RawClient c, string channel, string phase, int element,
@@ -418,6 +421,9 @@ namespace ZTransport {
                     if (Put(c, "c", "Liquid", WATER, 0, 300) != null) errors.Add("accepted 0 kg");
                 }
                 using (var c = new RawClient(srv.port, true, 3)) {
+                    if (Put(c, null, "Solid", ROCK, 1, 300) != null) errors.Add("accepted a solid packet without a channel");
+                }
+                using (var c = new RawClient(srv.port, true, 3)) {
                     JObject r = Put(c, new string('频', 32), "Liquid", WATER, 1, 300);
                     if (r == null || !(bool)r["accepted"]) errors.Add("refused a 32-character name");
                 }
@@ -426,7 +432,60 @@ namespace ZTransport {
                         errors.Add("version 4: " + (c.handshake_reply == null ? "no reply" : c.handshake_reply.ToString(Formatting.None)));
                 }
                 Result("S10", errors.Count == 0,
-                       "4 bad channel names and a 0 kg packet refused (connection dropped), 32-char name ok, v4 too new"
+                       "4 bad channel names, a 0 kg packet and a solid packet off channels refused (connection dropped), 32-char name ok, v4 too new"
+                       + (errors.Count == 0 ? "" : ": " + string.Join(", ", errors)));
+            }
+
+            // S11: solids and items in a channel: chunks merge per element and
+            // come out at most 20 kg at a time; items come out oldest first, or
+            // the oldest with a given tag; list_channel tells what is there.
+            using (var srv = new ServerProc(exe, ""))
+            using (var a = new RawClient(srv.port, true, 3))
+            using (var b = new RawClient(srv.port, true, 3)) {
+                var errors = new List<string>();
+                var item_rng = new Random(11);
+                if (Put(a, "box", "Solid", ROCK, 15, 300)?["accepted"]?.Value<bool>() != true
+                    || Put(a, "box", "Solid", ROCK, 15, 400)?["accepted"]?.Value<bool>() != true)
+                    errors.Add("solid deposit refused");
+                var items = new[] { "Egg", "Ore", "Egg" }.Select(tag => new JObject {
+                        { "tag", tag }, { "data", Program.RandomBase64(item_rng, 200) } }).ToList();
+                foreach (JObject item in items) {
+                    var m = Msg("send_object", 1, 1, 1);
+                    m["channel"] = "box"; m["tag"] = item["tag"]; m["object"] = item["data"];
+                    a.Send(m);
+                    JObject r = a.Expect("sent_object", 3000);
+                    if (r == null || !(bool)r["accepted"]) errors.Add("item deposit refused");
+                }
+                var list = Msg("list_channel", -1, 123456, 9); list["channel"] = "box";
+                b.Send(list);
+                JObject contents = b.Expect("channel_contents", 3000)?["contents"] as JObject;
+                string expected = "{\"gas\":{\"total\":0,\"items\":[]},\"liquid\":{\"total\":0,\"items\":[]},"
+                    + "\"solid\":{\"total\":1,\"items\":[{\"element\":" + ROCK + ",\"mass\":30.0,\"temperature\":350.0}]},"
+                    + "\"objects\":{\"total\":2,\"items\":[{\"tag\":\"Egg\",\"count\":2},{\"tag\":\"Ore\",\"count\":1}]}}";
+                if (contents == null || !JToken.DeepEquals(contents, JObject.Parse(expected)))
+                    errors.Add("contents " + (contents == null ? "missing" : contents.ToString(Formatting.None)));
+                Check(errors, "rock 1", Take(b, "box", "Solid"), ROCK, 20, 350);
+                Check(errors, "rock 2", Take(b, "box", "Solid", ROCK), ROCK, 10, 350);
+                if (!Empty(Take(b, "box", "Solid"))) errors.Add("solid not used up");
+                Func<string, JToken> take_item = tag => {
+                    var m = Msg("recv_object", 2, 2, 2); m["channel"] = "box";
+                    if (tag != null) m["tag"] = tag;
+                    b.Send(m);
+                    return b.Expect("got_object", 3000)?["object"];
+                };
+                foreach (var want in new[] { Tuple.Create("Ore", 1), Tuple.Create((string)null, 0),
+                                             Tuple.Create((string)null, 2), Tuple.Create((string)null, -1) }) {
+                    JToken got = take_item(want.Item1);
+                    bool ok = want.Item2 < 0 ? got != null && got.Type == JTokenType.Null
+                        : got != null && (string)got == (string)items[want.Item2]["data"];
+                    if (!ok) errors.Add("item " + (want.Item1 ?? "any") + " -> " + (got == null ? "no reply" : got.ToString(Formatting.None).Substring(0, Math.Min(20, got.ToString(Formatting.None).Length))));
+                }
+                b.Send(list);
+                contents = b.Expect("channel_contents", 3000)?["contents"] as JObject;
+                if (contents == null || (int)contents["solid"]["total"] != 0 || (int)contents["objects"]["total"] != 0)
+                    errors.Add("not empty after: " + (contents == null ? "missing" : contents.ToString(Formatting.None)));
+                Result("S11", errors.Count == 0,
+                       "15 kg@300 K + 15 kg@400 K solid in, out as 20 + 10 kg@350 K; items Egg, Ore, Egg out by tag then oldest first; list_channel right before and after"
                        + (errors.Count == 0 ? "" : ": " + string.Join(", ", errors)));
             }
         }

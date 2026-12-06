@@ -413,6 +413,24 @@ namespace ZTransport {
                 }
             }
 
+            // N9: asking what a channel holds with no server gives an empty
+            // answer right away (the tooltip then shows nothing), not an exception.
+            {
+                var n = new Network();
+                bool ok = false;
+                string detail = "no answer";
+                try {
+                    JObject m = Network.make_message("list_channel", -1, 4242);
+                    m["channel"] = "box";
+                    n.send_message(m);
+                    JObject r = n.get_message_for("channel_contents", -1, 4242);
+                    ok = r != null && r["contents"] != null && r["contents"].Type == JTokenType.Null;
+                    if (r != null) detail = r.ToString(Formatting.None);
+                }
+                catch (Exception e) { detail = e.GetType().Name + ": " + e.Message; }
+                Result("N9", ok, "list_channel while disconnected: " + detail);
+            }
+
             Console.WriteLine();
             Console.WriteLine(failures == 0 ? "ALL PASS" : failures + " FAILED");
             Environment.Exit(failures);

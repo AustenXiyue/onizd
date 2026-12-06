@@ -544,6 +544,10 @@ async fn inner_client(out: &mut Outputter,
                                 client.flush().await?;
                                 continue
                             }
+                            if phase == Phase::Solid {
+                                return Err(errorize("Solid packets only travel \
+                                                     through channels"))
+                            }
                             let point = Point::new(x, y);
                             let accepted = map.lock().unwrap()
                                 .add_packet(point, &packet, phase);
@@ -603,6 +607,10 @@ async fn inner_client(out: &mut Outputter,
                                 client.flush().await?;
                                 continue
                             }
+                            if phase == Phase::Solid {
+                                return Err(errorize("Solid packets only travel \
+                                                     through channels"))
+                            }
                             let point = Point::new(x, y + recv_offset_y);
                             let packet = map.lock().unwrap().pop_packet(point, phase);
                             send_response(&mut client,
@@ -645,6 +653,25 @@ async fn inner_client(out: &mut Outputter,
                                 return Err(errorize("Received object was too \
                                                      many bytes long"))
                             }
+                            if let Some(channel) = optional_channel(&message["channel"])? {
+                                let tag = expect_string(&message["tag"], MAX_STRING)?;
+                                map.lock().unwrap().bank
+                                    .deposit_object(channel, tag,
+                                                    base64_object.to_owned());
+                                send_response(&mut client,
+                                              json!({
+                                                  "type": "sent_object",
+                                                  "x": x,
+                                                  "y": y,
+                                                  "accepted": true
+                                              }), &message["cookie"]).await?;
+                                if verbosity >= 1 {
+                                    writeln!(out, "  {} put a {:?} in channel {:?}",
+                                             peer, tag, channel).unwrap();
+                                }
+                                client.flush().await?;
+                                continue
+                            }
                             let point = Point::new(x, y);
                             let accepted = map.lock().unwrap()
                                 .add_object(point, raw_object);
@@ -672,6 +699,30 @@ async fn inner_client(out: &mut Outputter,
                         "recv_object" => {
                             let x = expect_int(&message["x"])?;
                             let y = expect_int::<i32>(&message["y"])?;
+                            if let Some(channel) = optional_channel(&message["channel"])? {
+                                let tag = match &message["tag"] {
+                                    Value::Null => None,
+                                    x => Some(expect_string(x, MAX_STRING)?),
+                                };
+                                let object = map.lock().unwrap().bank
+                                    .withdraw_object(channel, tag);
+                                if verbosity >= 1 {
+                                    writeln!(out, "  {} took {} from channel {:?} \
+                                                   ({})", peer,
+                                             tag.unwrap_or("an object"), channel,
+                                             if object.is_some() { "got one" }
+                                             else { "got nothing" }).unwrap();
+                                }
+                                send_response(&mut client,
+                                              json!({
+                                                  "type": "got_object",
+                                                  "x": x,
+                                                  "y": y,
+                                                  "object": object,
+                                              }), &message["cookie"]).await?;
+                                client.flush().await?;
+                                continue
+                            }
                             let point = Point::new(x, y + recv_offset_y);
                             let object = map.lock().unwrap().pop_object(point)
                                 .map(base64::encode);
@@ -694,6 +745,23 @@ async fn inner_client(out: &mut Outputter,
                                                  peer, point),
                                 }.unwrap();
                             }
+                        },
+                        "list_channel" => {
+                            let x = expect_int::<i32>(&message["x"])?;
+                            let y = expect_int::<i32>(&message["y"])?;
+                            let channel = match optional_channel(&message["channel"])? {
+                                Some(x) => x,
+                                None => return Err(errorize("`list_channel` \
+                                                             needs a channel")),
+                            };
+                            let contents = map.lock().unwrap().bank.contents(channel);
+                            send_response(&mut client,
+                                          json!({
+                                              "type": "channel_contents",
+                                              "x": x,
+                                              "y": y,
+                                              "contents": contents,
+                                          }), &message["cookie"]).await?;
                         },
                         "register" => {
                             let x = expect_int(&message["x"])?;

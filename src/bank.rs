@@ -17,20 +17,25 @@
  *
  */
 
-//! Named channels: shared, unlimited stores of gases and liquids. Anyone who
-//! knows a channel's name can put material into it or take material out.
-//! Unlike the per-point queues in `Map`, a channel never refuses a deposit,
-//! and keeps every element separately, merged into one stock per element.
+//! Named channels: shared, unlimited stores of gases, liquids and solids.
+//! Anyone who knows a channel's name can put things into it or take them out.
+//! Unlike the per-point queues in `Map`, a channel never refuses a deposit.
+//! Elements are kept separately, merged into one stock per element; other
+//! items (food, eggs, equipment...) are kept whole, one by one, in the order
+//! they came in.
 
 use std::{
     cmp::Ordering,
-    collections::hash_map::{HashMap,Entry},
+    collections::{VecDeque, hash_map::{HashMap,Entry}},
 };
 use serde::{Serialize,Deserialize};
+use serde_json::{Value,json};
 use crate::*;
 
 /// Longest channel name we accept, in characters.
 pub const MAX_CHANNEL: usize = 32;
+/// Most entries of each kind `contents` lists.
+pub const MAX_LISTED: usize = 20;
 
 /// All of one element held in one channel. Mass and temperature are kept as
 /// `f64`, so that adding a 1kg packet to a stock of many tonnes is not lost to
@@ -50,12 +55,39 @@ pub struct StockGerms {
     count: i64,
 }
 
+/// An item that is not a plain element, as the client serialized it.
+#[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
+pub struct StoredObject {
+    /// The item's prefab tag, so receivers can ask for one kind.
+    tag: String,
+    /// Base64, exactly as `send_object` carried it.
+    data: String,
+}
+
 #[derive(Default,Debug,Serialize,Deserialize)]
 pub struct Channel {
     #[serde(default)]
     gas: HashMap<i32, Stock>,
     #[serde(default)]
     liquid: HashMap<i32, Stock>,
+    #[serde(default)]
+    solid: HashMap<i32, Stock>,
+    #[serde(default)]
+    objects: VecDeque<StoredObject>,
+}
+
+impl Channel {
+    fn stocks(&mut self, phase: Phase) -> &mut HashMap<i32, Stock> {
+        match phase {
+            Phase::Gas => &mut self.gas,
+            Phase::Liquid => &mut self.liquid,
+            Phase::Solid => &mut self.solid,
+        }
+    }
+    fn is_empty(&self) -> bool {
+        self.gas.is_empty() && self.liquid.is_empty() && self.solid.is_empty()
+            && self.objects.is_empty()
+    }
 }
 
 #[derive(Default,Debug,Serialize,Deserialize)]
@@ -68,12 +100,8 @@ impl Bank {
     pub fn is_empty(&self) -> bool { self.channels.is_empty() }
     /// Puts a packet into a channel. Always succeeds.
     pub fn deposit(&mut self, channel: &str, phase: Phase, packet: &MatPacket) {
-        let channel = self.channels.entry(channel.to_owned())
-            .or_insert_with(Channel::default);
-        let stocks = match phase {
-            Phase::Gas => &mut channel.gas,
-            Phase::Liquid => &mut channel.liquid,
-        };
+        let stocks = self.channels.entry(channel.to_owned())
+            .or_insert_with(Channel::default).stocks(phase);
         let mass = packet.mass as f64;
         let temperature = packet.temperature as f64;
         let germs = packet.germs.filter(|x| x.count > 0)
@@ -111,10 +139,7 @@ impl Bank {
     pub fn withdraw(&mut self, channel_name: &str, phase: Phase,
                     element: Option<i32>) -> Option<MatPacket> {
         let channel = self.channels.get_mut(channel_name)?;
-        let stocks = match phase {
-            Phase::Gas => &mut channel.gas,
-            Phase::Liquid => &mut channel.liquid,
-        };
+        let stocks = channel.stocks(phase);
         let element = match element {
             Some(x) => x,
             None => *stocks.iter()
@@ -149,10 +174,66 @@ impl Bank {
             stock.mass -= mass;
             if stock.germs.map_or(false, |x| x.count <= 0) { stock.germs = None }
         }
-        if channel.gas.is_empty() && channel.liquid.is_empty() {
-            self.channels.remove(channel_name);
-        }
+        if channel.is_empty() { self.channels.remove(channel_name); }
         Some(packet)
+    }
+    /// Puts a whole item into a channel. Always succeeds.
+    pub fn deposit_object(&mut self, channel: &str, tag: &str, data: String) {
+        self.channels.entry(channel.to_owned())
+            .or_insert_with(Channel::default)
+            .objects.push_back(StoredObject { tag: tag.to_owned(), data });
+    }
+    /// Takes the oldest item out of a channel, or the oldest with the given
+    /// tag. Returns its data (Base64), or `None` if there was nothing
+    /// suitable.
+    pub fn withdraw_object(&mut self, channel_name: &str, tag: Option<&str>)
+                           -> Option<String> {
+        let channel = self.channels.get_mut(channel_name)?;
+        let index = match tag {
+            None => 0,
+            Some(tag) => channel.objects.iter().position(|x| x.tag == tag)?,
+        };
+        let object = channel.objects.remove(index)?;
+        if channel.is_empty() { self.channels.remove(channel_name); }
+        Some(object.data)
+    }
+    /// What a channel holds, for display: per phase, the elements held most
+    /// of (up to `MAX_LISTED`, with mass and temperature) and how many
+    /// elements there are in all; the same for items, by count per tag.
+    pub fn contents(&self, channel_name: &str) -> Value {
+        let empty = Channel::default();
+        let channel = self.channels.get(channel_name).unwrap_or(&empty);
+        let list = |stocks: &HashMap<i32, Stock>| {
+            let mut sorted: Vec<_> = stocks.iter().collect();
+            sorted.sort_by(|a, b| b.1.mass.partial_cmp(&a.1.mass)
+                           .unwrap_or(Ordering::Equal).then(a.0.cmp(b.0)));
+            json!({
+                "total": sorted.len(),
+                "items": sorted.iter().take(MAX_LISTED).map(|(element, stock)| json!({
+                    "element": element,
+                    "mass": stock.mass,
+                    "temperature": stock.temperature,
+                })).collect::<Vec<_>>(),
+            })
+        };
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for object in channel.objects.iter() {
+            *counts.entry(&object.tag).or_insert(0) += 1;
+        }
+        let mut counts: Vec<_> = counts.into_iter().collect();
+        counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        json!({
+            "gas": list(&channel.gas),
+            "liquid": list(&channel.liquid),
+            "solid": list(&channel.solid),
+            "objects": {
+                "total": counts.len(),
+                "items": counts.iter().take(MAX_LISTED).map(|(tag, count)| json!({
+                    "tag": tag,
+                    "count": count,
+                })).collect::<Vec<_>>(),
+            },
+        })
     }
 }
 
@@ -238,14 +319,66 @@ mod tests {
     }
 
     #[test]
+    fn solids_merge_and_come_out_in_rail_sized_packets() {
+        const IRON_ORE: i32 = -1;
+        let mut bank = Bank::default();
+        bank.deposit("c", Phase::Solid, &packet(IRON_ORE, 20.0, 300.0, None));
+        bank.deposit("c", Phase::Solid, &packet(IRON_ORE, 15.0, 335.0, None));
+        let got = bank.withdraw("c", Phase::Solid, Some(IRON_ORE)).unwrap();
+        assert_eq!(got.mass, 20.0);
+        assert!((got.temperature - 315.0).abs() < 1e-3);
+        assert_eq!(bank.withdraw("c", Phase::Solid, None).unwrap().mass, 15.0);
+        assert!(bank.is_empty());
+    }
+
+    #[test]
+    fn objects_come_out_oldest_first_or_by_tag() {
+        let mut bank = Bank::default();
+        bank.deposit_object("c", "Egg", "e1".to_owned());
+        bank.deposit_object("c", "Meal", "m1".to_owned());
+        bank.deposit_object("c", "Egg", "e2".to_owned());
+        assert_eq!(bank.withdraw_object("c", Some("Meal")).as_deref(), Some("m1"));
+        assert!(bank.withdraw_object("c", Some("Meal")).is_none());
+        // a stock of something else keeps the channel alive meanwhile
+        bank.deposit("c", Phase::Gas, &packet(OXYGEN, 1.0, 300.0, None));
+        assert_eq!(bank.withdraw_object("c", None).as_deref(), Some("e1"));
+        assert_eq!(bank.withdraw_object("c", None).as_deref(), Some("e2"));
+        assert!(bank.withdraw_object("c", None).is_none());
+        assert!(!bank.is_empty());
+        bank.withdraw("c", Phase::Gas, None);
+        assert!(bank.is_empty());
+    }
+
+    #[test]
+    fn lists_contents_largest_first_and_capped() {
+        let mut bank = Bank::default();
+        for element in 0 .. 25 {
+            bank.deposit("c", Phase::Liquid, &packet(element, 1.0 + element as f32, 300.0, None));
+        }
+        bank.deposit_object("c", "Egg", "e1".to_owned());
+        bank.deposit_object("c", "Meal", "m1".to_owned());
+        bank.deposit_object("c", "Meal", "m2".to_owned());
+        let contents = bank.contents("c");
+        assert_eq!(contents["liquid"]["total"], 25);
+        let items = contents["liquid"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), MAX_LISTED);
+        assert_eq!(items[0]["element"], 24);
+        assert_eq!(contents["objects"]["items"][0], json!({"tag": "Meal", "count": 2}));
+        assert_eq!(contents["gas"]["total"], 0);
+        assert_eq!(bank.contents("nothing")["solid"]["total"], 0);
+    }
+
+    #[test]
     fn saves_and_loads() {
         let mut bank = Bank::default();
         bank.deposit("水", Phase::Liquid, &packet(WATER, 7.5, 300.0, Some((2, 42))));
         bank.deposit("air", Phase::Gas, &packet(OXYGEN, 0.5, 290.0, None));
+        bank.deposit_object("air", "Egg", "e1".to_owned());
         let json = serde_json::to_value(&bank).unwrap();
         let mut loaded: Bank = serde_json::from_value(json).unwrap();
         assert_eq!(loaded.channels["水"].liquid[&WATER],
                    bank.channels["水"].liquid[&WATER]);
         assert_eq!(loaded.withdraw("air", Phase::Gas, None).unwrap().mass, 0.5);
+        assert_eq!(loaded.withdraw_object("air", None).as_deref(), Some("e1"));
     }
 }
