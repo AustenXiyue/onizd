@@ -25,15 +25,15 @@ use crate::*;
 pub enum Phase { Gas, Liquid }
 #[derive(Clone,Copy,Debug,PartialEq,Serialize,Deserialize)]
 pub struct MatPacket {
-    element: i32,
-    mass: f32,
-    temperature: f32,
-    germs: Option<Germs>,
+    pub(crate) element: i32,
+    pub(crate) mass: f32,
+    pub(crate) temperature: f32,
+    pub(crate) germs: Option<Germs>,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 pub struct Germs {
-    id: i32,
-    count: i32,
+    pub(crate) id: i32,
+    pub(crate) count: i32,
 }
 
 impl Phase {

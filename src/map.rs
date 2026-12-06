@@ -73,6 +73,9 @@ pub struct Map {
     objects: HashMap<Point, Vec<Vec<u8>>>,
     registrations: HashMap<Point, Vec<(ClientID, String)>>,
     registration_senders: RegSender,
+    /// Named channels (protocol version 3). Saved under the `"channels"` key,
+    /// which servers that predate channels skip as an invalid point.
+    pub bank: Bank,
 }
 
 impl Map {
@@ -85,6 +88,7 @@ impl Map {
             objects: HashMap::new(),
             registrations: HashMap::new(),
             registration_senders: RegSender::new(),
+            bank: Bank::default(),
         }
     }
     /// Attempts to insert energy into the map at a given point. Returns the
@@ -327,6 +331,7 @@ impl Map {
         self.liquid_packets = HashMap::new();
         self.objects = HashMap::new();
         self.registrations = HashMap::new();
+        self.bank = Bank::default();
     }
     /// Attempts to initialize the map with saved data from the given path.
     /// May leave the map in a partly-populated state on failure; you should
@@ -342,6 +347,10 @@ impl Map {
             _ => return Err(errorize("saved map is not a JSON object"))
         };
         for (k,v) in value.into_iter() {
+            if k == "channels" {
+                self.bank = serde_json::from_value(v)?;
+                continue
+            }
             let mut kit = k.split(",");
             let (x, y) = match (kit.next(), kit.next(), kit.next()) {
                 (Some(x), Some(y), None) => (x, y),
@@ -446,6 +455,9 @@ impl Map {
                 set_tile_key(&mut saved, *k, "objects",
                              Value::Array(arr))
             }
+        }
+        if !self.bank.is_empty() {
+            saved.insert("channels".to_owned(), serde_json::to_value(&self.bank)?);
         }
         let mut file = File::create(path)?;
         serde_json::to_writer(&mut file, &Value::Object(saved))?;

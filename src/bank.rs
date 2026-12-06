@@ -1,0 +1,251 @@
+/*
+ *
+ * This file is part of onizd, copyright ©2026 AustenXiyue.
+ *
+ * onizd is free software: you can redistribute it and/or modify it under the
+ * terms of the GNU General Public License as published by the Free Software
+ * Foundation, either version 3 of the License, or (at your option) any later
+ * version.
+ *
+ * onizd is distributed in the hope that it will be useful, but WITHOUT ANY
+ * WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+ * FOR A PARTICULAR PURPOSE. See the GNU General Public License for more
+ * details.
+ *
+ * You should have received a copy of the GNU General Public License along with
+ * onizd. If not, see <https://www.gnu.org/licenses/>.
+ *
+ */
+
+//! Named channels: shared, unlimited stores of gases and liquids. Anyone who
+//! knows a channel's name can put material into it or take material out.
+//! Unlike the per-point queues in `Map`, a channel never refuses a deposit,
+//! and keeps every element separately, merged into one stock per element.
+
+use std::{
+    cmp::Ordering,
+    collections::hash_map::{HashMap,Entry},
+};
+use serde::{Serialize,Deserialize};
+use crate::*;
+
+/// Longest channel name we accept, in characters.
+pub const MAX_CHANNEL: usize = 32;
+
+/// All of one element held in one channel. Mass and temperature are kept as
+/// `f64`, so that adding a 1kg packet to a stock of many tonnes is not lost to
+/// rounding.
+#[derive(Clone,Copy,Debug,PartialEq,Serialize,Deserialize)]
+pub struct Stock {
+    /// kg
+    mass: f64,
+    /// K
+    temperature: f64,
+    germs: Option<StockGerms>,
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
+pub struct StockGerms {
+    id: i32,
+    count: i64,
+}
+
+#[derive(Default,Debug,Serialize,Deserialize)]
+pub struct Channel {
+    #[serde(default)]
+    gas: HashMap<i32, Stock>,
+    #[serde(default)]
+    liquid: HashMap<i32, Stock>,
+}
+
+#[derive(Default,Debug,Serialize,Deserialize)]
+#[serde(transparent)]
+pub struct Bank {
+    channels: HashMap<String, Channel>,
+}
+
+impl Bank {
+    pub fn is_empty(&self) -> bool { self.channels.is_empty() }
+    /// Puts a packet into a channel. Always succeeds.
+    pub fn deposit(&mut self, channel: &str, phase: Phase, packet: &MatPacket) {
+        let channel = self.channels.entry(channel.to_owned())
+            .or_insert_with(Channel::default);
+        let stocks = match phase {
+            Phase::Gas => &mut channel.gas,
+            Phase::Liquid => &mut channel.liquid,
+        };
+        let mass = packet.mass as f64;
+        let temperature = packet.temperature as f64;
+        let germs = packet.germs.filter(|x| x.count > 0)
+            .map(|x| StockGerms { id: x.id, count: x.count as i64 });
+        match stocks.entry(packet.element) {
+            Entry::Vacant(entry) => {
+                entry.insert(Stock { mass, temperature, germs });
+            },
+            Entry::Occupied(mut entry) => {
+                let stock = entry.get_mut();
+                let total = stock.mass + mass;
+                stock.temperature = (stock.temperature * stock.mass
+                                     + temperature * mass) / total;
+                stock.mass = total;
+                // Same rule as `Germs::merge`: one kind of germ per stock; when
+                // two kinds meet, the larger count wins (the lower id on a
+                // tie) and the other is lost.
+                stock.germs = match (stock.germs, germs) {
+                    (None, x) | (x, None) => x,
+                    (Some(a), Some(b)) if a.id == b.id =>
+                        Some(StockGerms { id: a.id,
+                                          count: a.count.saturating_add(b.count) }),
+                    (Some(a), Some(b)) =>
+                        if b.count > a.count
+                            || (b.count == a.count && b.id < a.id) { Some(b) }
+                        else { Some(a) },
+                };
+            },
+        }
+    }
+    /// Takes up to one full packet out of a channel: of `element` if given,
+    /// otherwise of whichever element the channel holds the most of. Germs
+    /// leave in proportion to the mass taken. Returns `None` if there was
+    /// nothing suitable.
+    pub fn withdraw(&mut self, channel_name: &str, phase: Phase,
+                    element: Option<i32>) -> Option<MatPacket> {
+        let channel = self.channels.get_mut(channel_name)?;
+        let stocks = match phase {
+            Phase::Gas => &mut channel.gas,
+            Phase::Liquid => &mut channel.liquid,
+        };
+        let element = match element {
+            Some(x) => x,
+            None => *stocks.iter()
+                .max_by(|a, b| a.1.mass.partial_cmp(&b.1.mass)
+                        .unwrap_or(Ordering::Equal)
+                        // deterministic on a tie: the lower id
+                        .then(b.0.cmp(a.0)))?
+                .0,
+        };
+        let stock = stocks.get_mut(&element)?;
+        let mass = stock.mass.min(phase.get_max_stack_size() as f64);
+        let all = mass >= stock.mass;
+        let germs = match stock.germs {
+            None => None,
+            Some(ref mut germs) => {
+                let count = if all { germs.count }
+                    else { (germs.count as f64 * mass / stock.mass).round() as i64 };
+                let count = count.min(i32::MAX as i64);
+                germs.count -= count;
+                if count > 0 { Some(Germs { id: germs.id, count: count as i32 }) }
+                else { None }
+            },
+        };
+        let packet = MatPacket {
+            element,
+            mass: mass as f32,
+            temperature: stock.temperature as f32,
+            germs,
+        };
+        if all { stocks.remove(&element); }
+        else {
+            stock.mass -= mass;
+            if stock.germs.map_or(false, |x| x.count <= 0) { stock.germs = None }
+        }
+        if channel.gas.is_empty() && channel.liquid.is_empty() {
+            self.channels.remove(channel_name);
+        }
+        Some(packet)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WATER: i32 = 1836671383;
+    const ETHANOL: i32 = -87974045;
+    const OXYGEN: i32 = -1528777920;
+
+    fn packet(element: i32, mass: f32, temperature: f32,
+              germs: Option<(i32, i32)>) -> MatPacket {
+        MatPacket { element, mass, temperature,
+                    germs: germs.map(|(id, count)| Germs { id, count }) }
+    }
+
+    #[test]
+    fn merges_mass_temperature_and_germs() {
+        let mut bank = Bank::default();
+        bank.deposit("c", Phase::Liquid, &packet(WATER, 10.0, 300.0, Some((0, 1000))));
+        bank.deposit("c", Phase::Liquid, &packet(WATER, 30.0, 340.0, Some((0, 500))));
+        let stock = bank.channels["c"].liquid[&WATER];
+        assert_eq!(stock.mass, 40.0);
+        assert!((stock.temperature - 330.0).abs() < 1e-9);
+        assert_eq!(stock.germs, Some(StockGerms { id: 0, count: 1500 }));
+        // a different germ with fewer members loses...
+        bank.deposit("c", Phase::Liquid, &packet(WATER, 1.0, 330.0, Some((3, 10))));
+        assert_eq!(bank.channels["c"].liquid[&WATER].germs.unwrap().id, 0);
+        // ...and one with more wins
+        bank.deposit("c", Phase::Liquid, &packet(WATER, 1.0, 330.0, Some((3, 9000))));
+        assert_eq!(bank.channels["c"].liquid[&WATER].germs,
+                   Some(StockGerms { id: 3, count: 9000 }));
+    }
+
+    #[test]
+    fn withdraws_one_packet_with_proportional_germs() {
+        let mut bank = Bank::default();
+        bank.deposit("c", Phase::Liquid, &packet(WATER, 10.0, 300.0, Some((0, 1000))));
+        bank.deposit("c", Phase::Liquid, &packet(WATER, 15.0, 300.0, Some((0, 1500))));
+        let got = bank.withdraw("c", Phase::Liquid, None).unwrap();
+        assert_eq!((got.element, got.mass), (WATER, 10.0));
+        assert_eq!(got.germs, Some(Germs { id: 0, count: 1000 }));
+        let got = bank.withdraw("c", Phase::Liquid, None).unwrap();
+        assert_eq!(got.mass, 10.0);
+        let got = bank.withdraw("c", Phase::Liquid, None).unwrap();
+        assert_eq!(got.mass, 5.0);
+        assert_eq!(got.germs, Some(Germs { id: 0, count: 500 }));
+        // empty stocks and channels go away
+        assert!(bank.withdraw("c", Phase::Liquid, None).is_none());
+        assert!(bank.is_empty());
+    }
+
+    #[test]
+    fn filters_by_element_and_phase() {
+        let mut bank = Bank::default();
+        bank.deposit("c", Phase::Liquid, &packet(WATER, 2.0, 300.0, None));
+        bank.deposit("c", Phase::Liquid, &packet(ETHANOL, 5.0, 280.0, None));
+        assert!(bank.withdraw("c", Phase::Gas, None).is_none());
+        assert!(bank.withdraw("other", Phase::Liquid, None).is_none());
+        assert_eq!(bank.withdraw("c", Phase::Liquid, Some(WATER)).unwrap().element,
+                   WATER);
+        assert!(bank.withdraw("c", Phase::Liquid, Some(WATER)).is_none());
+        // with no filter, the element held most of comes first
+        bank.deposit("c", Phase::Liquid, &packet(WATER, 1.0, 300.0, None));
+        assert_eq!(bank.withdraw("c", Phase::Liquid, None).unwrap().element,
+                   ETHANOL);
+        // gas packets top out at 1kg
+        bank.deposit("g", Phase::Gas, &packet(OXYGEN, 1.0, 300.0, None));
+        bank.deposit("g", Phase::Gas, &packet(OXYGEN, 1.0, 300.0, None));
+        assert_eq!(bank.withdraw("g", Phase::Gas, None).unwrap().mass, 1.0);
+    }
+
+    #[test]
+    fn large_stocks_keep_small_deposits() {
+        let mut bank = Bank::default();
+        for _ in 0 .. 100_000 {
+            bank.deposit("c", Phase::Liquid, &packet(WATER, 10.0, 300.0, None));
+        }
+        bank.deposit("c", Phase::Liquid, &packet(WATER, 0.001, 300.0, None));
+        let mass = bank.channels["c"].liquid[&WATER].mass;
+        assert!((mass - 1_000_000.001).abs() < 1e-6, "{}", mass);
+    }
+
+    #[test]
+    fn saves_and_loads() {
+        let mut bank = Bank::default();
+        bank.deposit("水", Phase::Liquid, &packet(WATER, 7.5, 300.0, Some((2, 42))));
+        bank.deposit("air", Phase::Gas, &packet(OXYGEN, 0.5, 290.0, None));
+        let json = serde_json::to_value(&bank).unwrap();
+        let mut loaded: Bank = serde_json::from_value(json).unwrap();
+        assert_eq!(loaded.channels["水"].liquid[&WATER],
+                   bank.channels["水"].liquid[&WATER]);
+        assert_eq!(loaded.withdraw("air", Phase::Gas, None).unwrap().mass, 0.5);
+    }
+}

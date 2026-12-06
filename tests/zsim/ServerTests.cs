@@ -131,6 +131,45 @@ namespace ZTransport {
             return new JObject { { "type", type }, { "x", x }, { "y", y }, { "cookie", cookie } };
         }
 
+        const int WATER = 1836671383, ETHANOL = -87974045, OXYGEN = -1528777920;
+
+        // send_packet into a channel; returns the server's reply (null: none).
+        static JObject Put(RawClient c, string channel, string phase, int element,
+                           double mass, double temperature, JObject germs = null) {
+            var m = Msg("send_packet", 1, 1, 1); m["phase"] = phase; m["channel"] = channel;
+            var p = new JObject { { "element", element }, { "mass", mass }, { "temperature", temperature } };
+            if (germs != null) p["germs"] = germs;
+            m["packet"] = p;
+            try { c.Send(m); } catch (IOException) { return null; } // server hung up
+            return c.Expect("sent_packet", 3000);
+        }
+
+        // recv_packet from a channel (or, with channel null, from point 2,2);
+        // returns the packet, JSON null when empty, or null with no reply.
+        static JToken Take(RawClient c, string channel, string phase, int? element = null) {
+            var m = Msg("recv_packet", 2, 2, 2); m["phase"] = phase;
+            if (channel != null) m["channel"] = channel;
+            if (element != null) m["element"] = element.Value;
+            try { c.Send(m); } catch (IOException) { return null; } // server hung up
+            JObject r = c.Expect("got_packet", 3000);
+            return r == null ? null : r["packet"];
+        }
+
+        // Checks a taken packet; adds a description of any mismatch to `errors`.
+        static void Check(List<string> errors, string what, JToken p, int element,
+                          double mass, double temperature, int germs = -1) {
+            bool ok = p != null && p.Type == JTokenType.Object
+                && (int)p["element"] == element
+                && Math.Abs((double)p["mass"] - mass) < 1e-4
+                && Math.Abs((double)p["temperature"] - temperature) < 1e-2
+                && (germs < 0 ? p["germs"] == null || p["germs"].Type == JTokenType.Null
+                    : p["germs"] != null && p["germs"].Type == JTokenType.Object
+                      && (int)p["germs"]["count"] == germs);
+            if (!ok) errors.Add(what + ": " + (p == null ? "no reply" : p.ToString(Formatting.None)));
+        }
+
+        static bool Empty(JToken p) { return p != null && p.Type == JTokenType.Null; }
+
         public static void Run(string[] args) {
             if (args.Length < 2) {
                 Console.WriteLine("usage: zsim server <path to onizd.exe> [--fast]");
@@ -238,22 +277,26 @@ namespace ZTransport {
             if (!skip_slow) {
                 string file = Path.Combine(Path.GetTempPath(), "zsim-map-" + Guid.NewGuid().ToString("N") + ".json");
                 int got_joules = -1;
+                var channel_errors = new List<string>();
                 using (var srv = new ServerProc(exe, "-s \"" + file + "\""))
-                using (var a = new RawClient(srv.port, true)) {
+                using (var a = new RawClient(srv.port, true, 3)) {
                     var m = Msg("send_joules", 3, 3, 1); m["joules"] = 500; a.Send(m);
                     a.Expect("sent_joules", 3000);
+                    Put(a, "keep", "Liquid", WATER, 7.5, 300);
                     Thread.Sleep(65000);
                     srv.Kill();
                 }
                 using (var srv = new ServerProc(exe, "-s \"" + file + "\""))
-                using (var b = new RawClient(srv.port, true)) {
+                using (var b = new RawClient(srv.port, true, 3)) {
                     var m = Msg("recv_joules", 3, 3, 1); m["max_joules"] = 1000; b.Send(m);
                     JObject r = b.Expect("got_joules", 3000);
                     if (r != null) got_joules = (int)r["joules"];
+                    Check(channel_errors, "channel", Take(b, "keep", "Liquid"), WATER, 7.5, 300);
                 }
                 foreach (string f in new[] { file, file + "~", file + "^" }) try { File.Delete(f); } catch { }
-                Result("S5", got_joules == 500,
-                       "500 J stored, server killed after 65 s, restarted: " + got_joules + " J recovered");
+                Result("S5", got_joules == 500 && channel_errors.Count == 0,
+                       "500 J and 7.5 kg in a channel stored, server killed after 65 s, restarted: " + got_joules
+                       + " J recovered, channel " + (channel_errors.Count == 0 ? "recovered" : string.Join(", ", channel_errors)));
             }
             else Console.WriteLine("S5   SKIP  (--fast)");
 
@@ -310,6 +353,81 @@ namespace ZTransport {
                 Result("S7", linked && sent != null && j == 700,
                        string.Format("mod Network class, offset mode: buildings linked={0}, 700 J sent -> {1} J received", linked, j));
                 A.connect(null, 0); B.connect(null, 0);
+            }
+
+            // S8: named channels: shared by everyone, one stock per element,
+            // filtered on the way out, separate from coordinate traffic.
+            using (var srv = new ServerProc(exe, ""))
+            using (var a = new RawClient(srv.port, true, 3))
+            using (var b = new RawClient(srv.port, true, 3)) {
+                var errors = new List<string>();
+                if (a.handshake_reply == null || (string)a.handshake_reply["type"] != "auth_ok") errors.Add("v3 handshake refused");
+                var germs = new JObject { { "id", 0 }, { "count", 1000 } };
+                foreach (var put in new[] {
+                        Put(a, "水-1", "Liquid", WATER, 10, 300, germs),
+                        Put(a, "水-1", "Liquid", WATER, 10, 360, germs),
+                        Put(a, "水-1", "Liquid", ETHANOL, 5, 280),
+                        Put(a, "水-1", "Gas", OXYGEN, 1, 300) })
+                    if (put == null || !(bool)put["accepted"]) errors.Add("deposit refused");
+                if (!Empty(Take(b, null, "Liquid"))) errors.Add("channel leaked into coordinates");
+                if (!Empty(Take(b, "other", "Liquid"))) errors.Add("other channel not empty");
+                Check(errors, "ethanol by filter", Take(b, "水-1", "Liquid", ETHANOL), ETHANOL, 5, 280);
+                Check(errors, "water 1", Take(b, "水-1", "Liquid"), WATER, 10, 330, 1000);
+                Check(errors, "water 2 (by the depositor)", Take(a, "水-1", "Liquid"), WATER, 10, 330, 1000);
+                if (!Empty(Take(b, "水-1", "Liquid"))) errors.Add("liquid not used up");
+                Check(errors, "oxygen", Take(b, "水-1", "Gas"), OXYGEN, 1, 300);
+                Result("S8", errors.Count == 0,
+                       "channel: 10 kg@300 K + 10 kg@360 K water, 5 kg ethanol, 1 kg oxygen in; out by filter, merged, from both clients"
+                       + (errors.Count == 0 ? "" : ": " + string.Join(", ", errors)));
+            }
+
+            // S9: a saved map with channels loads, next to coordinate data.
+            {
+                string file = Path.Combine(Path.GetTempPath(), "zsim-map-" + Guid.NewGuid().ToString("N") + ".json");
+                File.WriteAllText(file, "{\"4,4\":{\"energy\":250},\"channels\":{\"saved\":{\"liquid\":{\""
+                                  + WATER + "\":{\"mass\":1000000000.0,\"temperature\":300.0,\"germs\":null}}}}}");
+                var errors = new List<string>();
+                using (var srv = new ServerProc(exe, "-s \"" + file + "\""))
+                using (var c = new RawClient(srv.port, true, 3)) {
+                    if ((string)c.handshake_reply?["type"] != "auth_ok") errors.Add("v3 handshake refused");
+                    else {
+                        Check(errors, "channel", Take(c, "saved", "Liquid", WATER), WATER, 10, 300);
+                        var m = Msg("recv_joules", 4, 4, 1); m["max_joules"] = 1000; c.Send(m);
+                        JObject r = c.Expect("got_joules", 3000);
+                        if (r == null || (int)r["joules"] != 250) errors.Add("energy " + (r == null ? "?" : r["joules"].ToString()));
+                    }
+                }
+                foreach (string f in new[] { file, file + "~", file + "^" }) try { File.Delete(f); } catch { }
+                Result("S9", errors.Count == 0, "map file with a 1e9 kg channel and 250 J at 4,4 loads"
+                       + (errors.Count == 0 ? "" : ": " + string.Join(", ", errors)));
+            }
+
+            // S10: bad channel names and nonsense packets are refused; version 4 is
+            // too new; a 32-character name is fine.
+            using (var srv = new ServerProc(exe, "")) {
+                var errors = new List<string>();
+                var bad = new[] { "", new string('x', 33), " pad", "a\u0001b" };
+                foreach (string name in bad) {
+                    using (var c = new RawClient(srv.port, true, 3)) {
+                        JObject r = Put(c, name, "Liquid", WATER, 1, 300);
+                        if (r != null || !Program.WaitFor(() => c.closed, 3000))
+                            errors.Add("accepted channel " + JsonConvert.ToString(name));
+                    }
+                }
+                using (var c = new RawClient(srv.port, true, 3)) {
+                    if (Put(c, "c", "Liquid", WATER, 0, 300) != null) errors.Add("accepted 0 kg");
+                }
+                using (var c = new RawClient(srv.port, true, 3)) {
+                    JObject r = Put(c, new string('频', 32), "Liquid", WATER, 1, 300);
+                    if (r == null || !(bool)r["accepted"]) errors.Add("refused a 32-character name");
+                }
+                using (var c = new RawClient(srv.port, true, 4)) {
+                    if (c.handshake_reply == null || (string)c.handshake_reply["what"] != "version_too_new")
+                        errors.Add("version 4: " + (c.handshake_reply == null ? "no reply" : c.handshake_reply.ToString(Formatting.None)));
+                }
+                Result("S10", errors.Count == 0,
+                       "4 bad channel names and a 0 kg packet refused (connection dropped), 32-char name ok, v4 too new"
+                       + (errors.Count == 0 ? "" : ": " + string.Join(", ", errors)));
             }
         }
 

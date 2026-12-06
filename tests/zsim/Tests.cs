@@ -57,7 +57,8 @@ namespace ZTransport {
             }
         }
 
-        public JObject Handshake() {
+        // `reply` picks the answer to the client's hello (null: auth_ok).
+        public JObject Handshake(Func<JObject, JObject> reply = null) {
             JObject hello = JObject.Parse(ReadRawLine());
             compressed = (string)hello["compression"] == "Zlib";
             if (compressed) {
@@ -66,7 +67,7 @@ namespace ZTransport {
                                       CompressionLevel.BestCompression, true);
                 zout.FlushMode = FlushType.Sync;
             }
-            Send(new JObject { { "type", "auth_ok" } });
+            Send((reply == null ? null : reply(hello)) ?? new JObject { { "type", "auth_ok" } });
             return hello;
         }
 
@@ -378,6 +379,38 @@ namespace ZTransport {
                 }
                 Result("N7", survived == rounds,
                        string.Format("60 rapid reconnects x{0}: network still working afterwards in {1}/{0} runs", rounds, survived));
+            }
+
+            // N8: a server from before channels refuses protocol 3; the client must
+            // ask again at once as version 2 (channels off), and use channels with a
+            // server that knows them.
+            {
+                var versions = new List<int>();
+                using (var old_srv = new MockServer((c, i) => {
+                    JObject hello = c.Handshake(h => (int)h["version"] > 2
+                        ? new JObject { { "type", "handshake_error" }, { "what", "version_too_new" },
+                                        { "supported_versions", new JArray(0, 1, 2) } }
+                        : null);
+                    lock (versions) versions.Add((int)hello["version"]);
+                    if ((int)hello["version"] > 2) { c.Close(); return; }
+                    c.ServeUntilClosed();
+                }))
+                using (var new_srv = new MockServer((c, i) => { c.Handshake(); c.ServeUntilClosed(); })) {
+                    var n = new Network();
+                    var sw = Stopwatch.StartNew();
+                    n.connect("127.0.0.1", (ushort)old_srv.port);
+                    bool old_ok = WaitFor(() => Active(n), 5000);
+                    long old_ms = sw.ElapsedMilliseconds;
+                    old_ok &= !n.channels_supported && n.get_connection_error() == null;
+                    n.connect("127.0.0.1", (ushort)new_srv.port);
+                    bool new_ok = WaitFor(() => Active(n) && n.channels_supported, 5000);
+                    string seen;
+                    lock (versions) seen = string.Join(",", versions);
+                    Result("N8", old_ok && old_ms < 3000 && new_ok && seen == "3,2",
+                           string.Format("old server: versions tried {0}, connected in {1} ms, channels={2}; new server: channels={3}",
+                                         seen, old_ms, old_ok ? "off" : "?", new_ok ? "on" : "off"));
+                    n.connect(null, 0);
+                }
             }
 
             Console.WriteLine();

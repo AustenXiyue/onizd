@@ -62,6 +62,8 @@ mod point;
 pub use point::*;
 mod map;
 pub use map::*;
+mod bank;
+pub use bank::*;
 mod mat;
 pub use mat::*;
 mod elemap;
@@ -82,7 +84,7 @@ pub const AUTH_BYTE_SIZE: usize = 5496;
 #[cfg(feature = "auth")]
 pub const NUM_CHALLENGES: usize = 3;
 /// The list of version numbers this version of the server will support.
-pub const SUPPORTED_VERSIONS: &[i64] = &[0, 1, 2];
+pub const SUPPORTED_VERSIONS: &[i64] = &[0, 1, 2, 3];
 /// Suffix to add to a filename when making a backup.
 pub const BACKUP_SUFFIX: &str = "~";
 /// Suffix to add to a filename when writing.
@@ -120,6 +122,20 @@ fn expect_string(val: &Value, max_len: usize) -> std::io::Result<&str> {
             else { Ok(x) }
         },
         _ => Err(errorize("Needed a string, got something else")),
+    }
+}
+
+/// Reads the optional `channel` field of a `send_packet` / `recv_packet`.
+/// A channel name is 1 to `MAX_CHANNEL` characters, no control characters,
+/// no surrounding whitespace.
+fn optional_channel(val: &Value) -> std::io::Result<Option<&str>> {
+    match val {
+        Value::Null => Ok(None),
+        Value::String(ref x) if !x.is_empty()
+            && x.chars().count() <= MAX_CHANNEL
+            && x.trim() == x
+            && !x.chars().any(char::is_control) => Ok(Some(x)),
+        _ => Err(errorize("Invalid channel name")),
     }
 }
 
@@ -282,7 +298,10 @@ async fn inner_client(out: &mut Outputter,
             // `send_object` et. al.) from trying to send objects to old
             // servers (that will crash with an unfriendly message if they
             // receive one).
-            Some(1) | Some(2) => Ok((2, true)),
+            // Version 3 adds the optional `channel` (and, on `recv_packet`,
+            // `element`) fields; a server that predates them would silently
+            // treat channel traffic as coordinate traffic, hence the bump.
+            Some(1) | Some(2) | Some(3) => Ok((2, true)),
             // Older versions
             Some(x) if x < 0 => Err(("version_too_old", "client is too old")),
             // Newer versions
@@ -500,6 +519,31 @@ async fn inner_client(out: &mut Outputter,
                                 return Err(errorize("Received `MatPacket` had too \
                                                      much mass"))
                             }
+                            if let Some(channel) = optional_channel(&message["channel"])? {
+                                if !(packet.mass > 0.0 && packet.mass.is_finite()
+                                     && packet.temperature > 0.0
+                                     && packet.temperature.is_finite()) {
+                                    return Err(errorize("Received `MatPacket` had \
+                                                         nonsense mass or \
+                                                         temperature"))
+                                }
+                                map.lock().unwrap().bank
+                                    .deposit(channel, phase, &packet);
+                                send_response(&mut client,
+                                              json!({
+                                                  "type": "sent_packet",
+                                                  "x": x,
+                                                  "y": y,
+                                                  "accepted": true
+                                              }), &message["cookie"]).await?;
+                                if verbosity >= 1 {
+                                    writeln!(out, "  {} put {} {} in channel {:?}",
+                                             peer, phase, packet, channel)
+                                        .unwrap();
+                                }
+                                client.flush().await?;
+                                continue
+                            }
                             let point = Point::new(x, y);
                             let accepted = map.lock().unwrap()
                                 .add_packet(point, &packet, phase);
@@ -528,6 +572,37 @@ async fn inner_client(out: &mut Outputter,
                             let x = expect_int(&message["x"])?;
                             let y = expect_int::<i32>(&message["y"])?;
                             let phase = serde_json::from_value(message["phase"].clone())?;
+                            if let Some(channel) = optional_channel(&message["channel"])? {
+                                let element = match &message["element"] {
+                                    Value::Null => None,
+                                    x => Some(expect_int::<i32>(x)?),
+                                };
+                                let packet = map.lock().unwrap().bank
+                                    .withdraw(channel, phase, element);
+                                send_response(&mut client,
+                                              json!({
+                                                  "type": "got_packet",
+                                                  "x": x,
+                                                  "y": y,
+                                                  "phase": phase,
+                                                  "packet": packet,
+                                              }), &message["cookie"]).await?;
+                                if verbosity >= 1 {
+                                    match packet {
+                                        Some(packet) =>
+                                            writeln!(out, "  {} took {} from \
+                                                           channel {:?} (got {})",
+                                                     peer, phase, channel, packet),
+                                        None =>
+                                            writeln!(out, "  {} took {} from \
+                                                           channel {:?} (got \
+                                                           nothing)",
+                                                     peer, phase, channel),
+                                    }.unwrap();
+                                }
+                                client.flush().await?;
+                                continue
+                            }
                             let point = Point::new(x, y + recv_offset_y);
                             let packet = map.lock().unwrap().pop_packet(point, phase);
                             send_response(&mut client,
