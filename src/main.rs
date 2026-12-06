@@ -125,7 +125,7 @@ fn expect_string(val: &Value, max_len: usize) -> std::io::Result<&str> {
     }
 }
 
-/// Reads the optional `channel` field of a `send_packet` / `recv_packet`.
+/// Reads the optional `channel` field of a message.
 /// A channel name is 1 to `MAX_CHANNEL` characters, no control characters,
 /// no surrounding whitespace.
 fn optional_channel(val: &Value) -> std::io::Result<Option<&str>> {
@@ -467,6 +467,22 @@ async fn inner_client(out: &mut Outputter,
                             let x = expect_int(&message["x"])?;
                             let y = expect_int(&message["y"])?;
                             let joules = expect_int(&message["joules"])?;
+                            if let Some(channel) = optional_channel(&message["channel"])? {
+                                map.lock().unwrap().bank.deposit_joules(channel, joules);
+                                send_response(&mut client,
+                                              json!({
+                                                  "type": "sent_joules",
+                                                  "x": x,
+                                                  "y": y,
+                                                  "spare": 0
+                                              }), &message["cookie"]).await?;
+                                if verbosity >= 1 {
+                                    writeln!(out, "  {} put {}J in channel {:?}",
+                                             peer, joules, channel).unwrap();
+                                }
+                                client.flush().await?;
+                                continue
+                            }
                             let point = Point::new(x, y);
                             let spare = map.lock().unwrap().add_joules(point, joules);
                             send_response(&mut client,
@@ -493,6 +509,24 @@ async fn inner_client(out: &mut Outputter,
                             let x = expect_int(&message["x"])?;
                             let y = expect_int::<i32>(&message["y"])?;
                             let max_joules = expect_int(&message["max_joules"])?;
+                            if let Some(channel) = optional_channel(&message["channel"])? {
+                                let joules = map.lock().unwrap().bank
+                                    .withdraw_joules(channel, max_joules);
+                                send_response(&mut client,
+                                              json!({
+                                                  "type": "got_joules",
+                                                  "x": x,
+                                                  "y": y,
+                                                  "joules": joules,
+                                              }), &message["cookie"]).await?;
+                                if verbosity >= 1 {
+                                    writeln!(out, "  {} took {}J (of up to {}J)                                                    from channel {:?}",
+                                             peer, joules, max_joules, channel)
+                                        .unwrap();
+                                }
+                                client.flush().await?;
+                                continue
+                            }
                             let point = Point::new(x, y + recv_offset_y);
                             let joules = map.lock().unwrap().sub_joules(point,
                                                                         max_joules);
@@ -745,6 +779,38 @@ async fn inner_client(out: &mut Outputter,
                                                  peer, point),
                                 }.unwrap();
                             }
+                        },
+                        "send_heat" | "recv_heat" => {
+                            // Heat only lives in channels.
+                            let x = expect_int::<i32>(&message["x"])?;
+                            let y = expect_int::<i32>(&message["y"])?;
+                            let channel = match optional_channel(&message["channel"])? {
+                                Some(x) => x,
+                                None => return Err(errorize("Heat needs a channel")),
+                            };
+                            let sending = typ == "send_heat";
+                            let amount = message[if sending { "kdtu" } else { "max_kdtu" }]
+                                .as_f64()
+                                .filter(|x| x.is_finite() && *x <= MAX_HEAT
+                                        && (*x > 0.0 || (!sending && *x == 0.0)))
+                                .ok_or_else(|| errorize("Nonsense amount of heat"))?;
+                            let reply = if sending {
+                                map.lock().unwrap().bank.deposit_heat(channel, amount);
+                                json!({"type": "sent_heat", "x": x, "y": y,
+                                       "accepted": true})
+                            } else {
+                                let kdtu = map.lock().unwrap().bank
+                                    .withdraw_heat(channel, amount);
+                                json!({"type": "got_heat", "x": x, "y": y,
+                                       "kdtu": kdtu})
+                            };
+                            if verbosity >= 1 {
+                                writeln!(out, "  {} {} channel {:?}: {}",
+                                         peer, if sending { "put heat in" } else { "took heat from" },
+                                         channel, reply).unwrap();
+                            }
+                            send_response(&mut client, reply,
+                                          &message["cookie"]).await?;
                         },
                         "list_channel" => {
                             let x = expect_int::<i32>(&message["x"])?;

@@ -423,6 +423,21 @@ namespace ZTransport {
                 using (var c = new RawClient(srv.port, true, 3)) {
                     if (Put(c, null, "Solid", ROCK, 1, 300) != null) errors.Add("accepted a solid packet without a channel");
                 }
+                foreach (var heat in new[] {
+                        new JObject { { "type", "send_heat" }, { "kdtu", 10 } },
+                        new JObject { { "type", "send_heat" }, { "channel", "h" }, { "kdtu", 0 } },
+                        new JObject { { "type", "send_heat" }, { "channel", "h" }, { "kdtu", -5 } },
+                        new JObject { { "type", "send_heat" }, { "channel", "h" }, { "kdtu", 1e10 } },
+                        new JObject { { "type", "send_heat" }, { "channel", "h" }, { "kdtu", "lots" } },
+                        new JObject { { "type", "recv_heat" }, { "channel", "h" }, { "max_kdtu", -1 } } }) {
+                    using (var c = new RawClient(srv.port, true, 3)) {
+                        heat["x"] = 1; heat["y"] = 1; heat["cookie"] = 1;
+                        c.Send(heat);
+                        if (c.Expect(heat["type"].ToString() == "send_heat" ? "sent_heat" : "got_heat", 1500) != null
+                            || !Program.WaitFor(() => c.closed, 3000))
+                            errors.Add("accepted " + heat.ToString(Formatting.None));
+                    }
+                }
                 using (var c = new RawClient(srv.port, true, 3)) {
                     JObject r = Put(c, new string('频', 32), "Liquid", WATER, 1, 300);
                     if (r == null || !(bool)r["accepted"]) errors.Add("refused a 32-character name");
@@ -432,7 +447,7 @@ namespace ZTransport {
                         errors.Add("version 4: " + (c.handshake_reply == null ? "no reply" : c.handshake_reply.ToString(Formatting.None)));
                 }
                 Result("S10", errors.Count == 0,
-                       "4 bad channel names, a 0 kg packet and a solid packet off channels refused (connection dropped), 32-char name ok, v4 too new"
+                       "4 bad channel names, a 0 kg packet, a solid packet off channels and 6 bad heat messages refused (connection dropped), 32-char name ok, v4 too new"
                        + (errors.Count == 0 ? "" : ": " + string.Join(", ", errors)));
             }
 
@@ -459,7 +474,7 @@ namespace ZTransport {
                 var list = Msg("list_channel", -1, 123456, 9); list["channel"] = "box";
                 b.Send(list);
                 JObject contents = b.Expect("channel_contents", 3000)?["contents"] as JObject;
-                string expected = "{\"gas\":{\"total\":0,\"items\":[]},\"liquid\":{\"total\":0,\"items\":[]},"
+                string expected = "{\"energy\":0,\"heat\":0.0,\"gas\":{\"total\":0,\"items\":[]},\"liquid\":{\"total\":0,\"items\":[]},"
                     + "\"solid\":{\"total\":1,\"items\":[{\"element\":" + ROCK + ",\"mass\":30.0,\"temperature\":350.0}]},"
                     + "\"objects\":{\"total\":2,\"items\":[{\"tag\":\"Egg\",\"count\":2},{\"tag\":\"Ore\",\"count\":1}]}}";
                 if (contents == null || !JToken.DeepEquals(contents, JObject.Parse(expected)))
@@ -486,6 +501,47 @@ namespace ZTransport {
                     errors.Add("not empty after: " + (contents == null ? "missing" : contents.ToString(Formatting.None)));
                 Result("S11", errors.Count == 0,
                        "15 kg@300 K + 15 kg@400 K solid in, out as 20 + 10 kg@350 K; items Egg, Ore, Egg out by tag then oldest first; list_channel right before and after"
+                       + (errors.Count == 0 ? "" : ": " + string.Join(", ", errors)));
+            }
+
+            // S12: power and heat in a channel: shared, no limit, and no more
+            // comes out than went in. Power still works by coordinates too.
+            using (var srv = new ServerProc(exe, ""))
+            using (var a = new RawClient(srv.port, true, 3))
+            using (var b = new RawClient(srv.port, true, 3)) {
+                var errors = new List<string>();
+                Func<RawClient, string, JObject, string, JObject> ask = (c, type, m, reply) => {
+                    m["type"] = type; m["x"] = 3; m["y"] = 3; m["cookie"] = 5;
+                    c.Send(m);
+                    return c.Expect(reply, 3000);
+                };
+                for (int i = 0; i < 3; i++) {
+                    JObject r = ask(a, "send_joules", new JObject { { "channel", "grid" }, { "joules", 20000 } }, "sent_joules");
+                    if (r == null || (int)r["spare"] != 0) errors.Add("joules deposit " + (r == null ? "no reply" : r.ToString(Formatting.None)));
+                }
+                JObject coord = ask(a, "send_joules", new JObject { { "joules", 20000 } }, "sent_joules");
+                if (coord == null || (int)coord["spare"] != 10000) errors.Add("coordinates no longer capped at 10000 J");
+                foreach (double kdtu in new[] { 150.5, 49.5 }) {
+                    JObject r = ask(a, "send_heat", new JObject { { "channel", "grid" }, { "kdtu", kdtu } }, "sent_heat");
+                    if (r == null || !(bool)r["accepted"]) errors.Add("heat deposit refused");
+                }
+                var list = new JObject { { "channel", "grid" } };
+                JObject contents = ask(b, "list_channel", list, "channel_contents")?["contents"] as JObject;
+                if (contents == null || (long)contents["energy"] != 60000 || Math.Abs((double)contents["heat"] - 200) > 1e-9)
+                    errors.Add("contents " + (contents == null ? "missing" : contents.ToString(Formatting.None)));
+                int got1 = (int?)ask(b, "recv_joules", new JObject { { "channel", "grid" }, { "max_joules", 50000 } }, "got_joules")?["joules"] ?? -1;
+                int got2 = (int?)ask(b, "recv_joules", new JObject { { "channel", "grid" }, { "max_joules", 50000 } }, "got_joules")?["joules"] ?? -1;
+                double heat1 = (double?)ask(b, "recv_heat", new JObject { { "channel", "grid" }, { "max_kdtu", 120 } }, "got_heat")?["kdtu"] ?? -1;
+                double heat2 = (double?)ask(b, "recv_heat", new JObject { { "channel", "grid" }, { "max_kdtu", 120 } }, "got_heat")?["kdtu"] ?? -1;
+                double heat3 = (double?)ask(b, "recv_heat", new JObject { { "channel", "grid" }, { "max_kdtu", 0 } }, "got_heat")?["kdtu"] ?? -1;
+                if (got1 != 50000 || got2 != 10000) errors.Add(string.Format("joules out {0} + {1}", got1, got2));
+                if (Math.Abs(heat1 - 120) > 1e-9 || Math.Abs(heat2 - 80) > 1e-9 || heat3 != 0)
+                    errors.Add(string.Format("heat out {0} + {1} + {2}", heat1, heat2, heat3));
+                contents = ask(b, "list_channel", list, "channel_contents")?["contents"] as JObject;
+                if (contents == null || (long)contents["energy"] != 0 || (double)contents["heat"] != 0)
+                    errors.Add("not empty after: " + (contents == null ? "missing" : contents.ToString(Formatting.None)));
+                Result("S12", errors.Count == 0,
+                       "3 x 20 kJ and 150.5 + 49.5 kDTU in; out as 50 + 10 kJ and 120 + 80 + 0 kDTU; coordinates still capped at 10 kJ"
                        + (errors.Count == 0 ? "" : ": " + string.Join(", ", errors)));
             }
         }

@@ -431,6 +431,29 @@ namespace ZTransport {
                 Result("N9", ok, "list_channel while disconnected: " + detail);
             }
 
+            // N10: heat messages while disconnected: a sender keeps its heat
+            // (not accepted), a receiver gets none.
+            {
+                var n = new Network();
+                string detail;
+                bool ok = false;
+                try {
+                    JObject m = Network.make_message("send_heat", 8, 8);
+                    m["channel"] = "h"; m["kdtu"] = 12.5;
+                    n.send_message(m);
+                    m = Network.make_message("recv_heat", 9, 9);
+                    m["channel"] = "h"; m["max_kdtu"] = 200;
+                    n.send_message(m);
+                    JObject sent = n.get_message_for("sent_heat", 8, 8);
+                    JObject got = n.get_message_for("got_heat", 9, 9);
+                    ok = sent != null && !(bool)sent["accepted"] && got != null && (float)got["kdtu"] == 0f;
+                    detail = (sent == null ? "no sent_heat" : sent.ToString(Formatting.None)) + " "
+                        + (got == null ? "no got_heat" : got.ToString(Formatting.None));
+                }
+                catch (Exception e) { detail = e.GetType().Name + ": " + e.Message; }
+                Result("N10", ok, "heat while disconnected: " + detail);
+            }
+
             Console.WriteLine();
             Console.WriteLine(failures == 0 ? "ALL PASS" : failures + " FAILED");
             Environment.Exit(failures);

@@ -17,12 +17,14 @@
  *
  */
 
-//! Named channels: shared, unlimited stores of gases, liquids and solids.
+//! Named channels: shared, unlimited stores of gases, liquids, solids, power
+//! and heat.
 //! Anyone who knows a channel's name can put things into it or take them out.
 //! Unlike the per-point queues in `Map`, a channel never refuses a deposit.
 //! Elements are kept separately, merged into one stock per element; other
 //! items (food, eggs, equipment...) are kept whole, one by one, in the order
-//! they came in.
+//! they came in. Power (joules) and heat (kDTU) are plain amounts: what goes
+//! in can come out again, and no more.
 
 use std::{
     cmp::Ordering,
@@ -36,6 +38,8 @@ use crate::*;
 pub const MAX_CHANNEL: usize = 32;
 /// Most entries of each kind `contents` lists.
 pub const MAX_LISTED: usize = 20;
+/// Most heat, in kDTU, one `send_heat` or `recv_heat` may move.
+pub const MAX_HEAT: f64 = 1e9;
 
 /// All of one element held in one channel. Mass and temperature are kept as
 /// `f64`, so that adding a 1kg packet to a stock of many tonnes is not lost to
@@ -74,6 +78,12 @@ pub struct Channel {
     solid: HashMap<i32, Stock>,
     #[serde(default)]
     objects: VecDeque<StoredObject>,
+    /// J
+    #[serde(default)]
+    energy: u64,
+    /// kDTU (kJ)
+    #[serde(default)]
+    heat: f64,
 }
 
 impl Channel {
@@ -86,7 +96,7 @@ impl Channel {
     }
     fn is_empty(&self) -> bool {
         self.gas.is_empty() && self.liquid.is_empty() && self.solid.is_empty()
-            && self.objects.is_empty()
+            && self.objects.is_empty() && self.energy == 0 && self.heat <= 0.0
     }
 }
 
@@ -197,6 +207,42 @@ impl Bank {
         if channel.is_empty() { self.channels.remove(channel_name); }
         Some(object.data)
     }
+    /// Puts power into a channel. Always succeeds (it saturates at `u64::MAX`
+    /// joules, which nobody will reach).
+    pub fn deposit_joules(&mut self, channel: &str, joules: u32) {
+        let channel = self.channels.entry(channel.to_owned())
+            .or_insert_with(Channel::default);
+        channel.energy = channel.energy.saturating_add(joules as u64);
+    }
+    /// Takes up to `max` joules out of a channel; returns how many it took.
+    pub fn withdraw_joules(&mut self, channel_name: &str, max: u32) -> u32 {
+        let channel = match self.channels.get_mut(channel_name) {
+            Some(x) => x, None => return 0,
+        };
+        let joules = channel.energy.min(max as u64);
+        channel.energy -= joules;
+        if channel.is_empty() { self.channels.remove(channel_name); }
+        joules as u32
+    }
+    /// Puts heat (kDTU, finite and positive: the caller checks) into a
+    /// channel. Always succeeds.
+    pub fn deposit_heat(&mut self, channel: &str, kdtu: f64) {
+        self.channels.entry(channel.to_owned())
+            .or_insert_with(Channel::default).heat += kdtu;
+    }
+    /// Takes up to `max` kDTU of heat out of a channel; returns how much it
+    /// took.
+    pub fn withdraw_heat(&mut self, channel_name: &str, max: f64) -> f64 {
+        let channel = match self.channels.get_mut(channel_name) {
+            Some(x) => x, None => return 0.0,
+        };
+        let kdtu = channel.heat.min(max).max(0.0);
+        channel.heat -= kdtu;
+        // what rounding leaves behind is not worth keeping a channel for
+        if channel.heat < 1e-6 { channel.heat = 0.0 }
+        if channel.is_empty() { self.channels.remove(channel_name); }
+        kdtu
+    }
     /// What a channel holds, for display: per phase, the elements held most
     /// of (up to `MAX_LISTED`, with mass and temperature) and how many
     /// elements there are in all; the same for items, by count per tag.
@@ -226,6 +272,8 @@ impl Bank {
             "gas": list(&channel.gas),
             "liquid": list(&channel.liquid),
             "solid": list(&channel.solid),
+            "energy": channel.energy,
+            "heat": channel.heat,
             "objects": {
                 "total": counts.len(),
                 "items": counts.iter().take(MAX_LISTED).map(|(tag, count)| json!({
@@ -380,5 +428,27 @@ mod tests {
                    bank.channels["水"].liquid[&WATER]);
         assert_eq!(loaded.withdraw("air", Phase::Gas, None).unwrap().mass, 0.5);
         assert_eq!(loaded.withdraw_object("air", None).as_deref(), Some("e1"));
+    }
+
+    #[test]
+    fn power_and_heat_come_out_as_much_as_went_in() {
+        let mut bank = Bank::default();
+        assert_eq!(bank.withdraw_joules("p", 100), 0);
+        assert_eq!(bank.withdraw_heat("p", 100.0), 0.0);
+        bank.deposit_joules("p", u32::MAX);
+        bank.deposit_joules("p", 10);
+        bank.deposit_heat("p", 2.5);
+        bank.deposit_heat("p", 1.0);
+        let contents = bank.contents("p");
+        assert_eq!(contents["energy"], u32::MAX as u64 + 10);
+        assert_eq!(contents["heat"], 3.5);
+        let json = serde_json::to_value(&bank).unwrap();
+        let mut loaded: Bank = serde_json::from_value(json).unwrap();
+        assert_eq!(loaded.withdraw_joules("p", u32::MAX), u32::MAX);
+        assert_eq!(loaded.withdraw_joules("p", 100), 10);
+        assert_eq!(loaded.withdraw_heat("p", 3.0), 3.0);
+        assert_eq!(loaded.withdraw_heat("p", 3.0), 0.5);
+        // nothing left: the channel is gone
+        assert!(loaded.is_empty());
     }
 }
